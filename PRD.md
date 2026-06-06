@@ -1,738 +1,418 @@
-# Artifact Registry — Product Requirements Document
+# Product Requirements Document
+
+## Generic Artefact Registry with LLM-Driven Analysis
 
 **Version:** 1.0  
 **Status:** Draft  
-**Author:** Engineering  
-**Last Updated:** 2026-06-06
+**Author:** —  
+**Date:** June 2026
 
----
+-----
 
-## 1. Background & Motivation
+## 1. Purpose
 
-Many software and data platforms accumulate artifact management logic that becomes tightly coupled to a specific host application (e.g., Ritoo, aida). This coupling makes the registry hard to reuse, test, or evolve independently.
+This document specifies a generic, reusable **Artefact Registry** — a runtime store for named tabular datasets that can be populated from external computation engines, user file uploads, or derived analysis outputs. On top of the registry sits an LLM-powered analysis layer that can write and execute sandboxed Python against any registered artefact, with the ability to persist derived outputs back into the registry for chained analysis.
 
-This document specifies a **standalone, reusable Artifact Registry** that:
+The registry is domain-agnostic. It has no knowledge of how artefacts were produced or what they represent. Domain-specific semantics live in the descriptions attached to each artefact, which the LLM reads to reason about what analyses are meaningful.
 
-- Runs as an independent service with its own persistence layer and API.
-- Has zero runtime dependencies on Ritoo, aida, or any other host application.
-- Exposes a clean contract (REST + Python SDK) that any consumer can integrate with.
-- Enforces governance policies at the query and write layer with structured violations.
-- Ships with a conversational frontend (chatbot) powered by Claude that can ingest user data and generate + execute registry operations.
-
----
+-----
 
 ## 2. Goals
 
-| # | Goal |
-|---|------|
-| G1 | Provide a versioned, typed registry for any artifact (software builds, datasets, ML models, config bundles, documents). |
-| G2 | Enforce schema validation and policy rules; surface violations as first-class objects, not silent failures. |
-| G3 | Ship sample data, a sample query library (valid and policy-violating), and a full test suite that any developer can run locally. |
-| G4 | Provide a chatbot UI that accepts natural-language descriptions of artifacts, generates registry API calls, and executes them. |
-| G5 | Be deployable as a standalone Docker service with a single `docker compose up`. |
+- Provide a single, consistent interface for registering, retrieving, and describing tabular datasets regardless of their origin.
+- Enable an LLM to perform open-ended analysis against registered artefacts without being pre-programmed with specific analytical routines.
+- Allow derived analysis outputs to be registered back as first-class artefacts, enabling multi-step chained reasoning.
+- Accept user-uploaded files as artefacts via a chat interface, with automatic schema inference and LLM-generated descriptions.
+- Execute LLM-generated analysis code in a sandboxed environment that prevents filesystem, network, and interpreter escape.
+- Provide a test harness with synthetic data, valid and violating code examples, and a local chat UI for end-to-end validation.
 
-## 3. Non-Goals
+-----
 
-- This service does not store artifact binaries. It stores **metadata and lineage**; binaries live in a blob store (S3, GCS, Azure Blob) referenced by URI.
-- This service does not replicate or replace Ritoo/aida logic. It exposes a clean API they can call if needed.
-- Multi-tenancy beyond namespace-level isolation is out of scope for v1.
+## 3. Out of Scope
 
----
+- Persistence of artefacts across sessions (registry is in-memory per session).
+- Non-tabular artefacts (images, text blobs, binary files).
+- Authentication, authorisation, or multi-user isolation.
+- Any specific domain logic (the registry has no concept of finance, biology, logistics, etc.).
+
+-----
 
 ## 4. Core Concepts
 
-| Concept | Description |
-|---------|-------------|
-| **Artifact** | A versioned, typed unit of output: a software build, a dataset snapshot, an ML model, a config bundle, etc. |
-| **ArtifactType** | A schema definition: required fields, allowed field types, retention policies, access policies. |
-| **Version** | A specific immutable snapshot of an artifact. Versions are SemVer strings or auto-incrementing integers. |
-| **Tag** | An arbitrary key-value label attached to an artifact or version (e.g. `env=prod`, `team=mlops`). |
-| **Lineage** | A directed edge between artifact versions: `derived_from`, `depends_on`, `replaces`. |
-| **Policy** | A named rule evaluated at read or write time. Violations are returned in a structured `PolicyViolation` response. |
-| **Query** | A structured request against the registry: filter by type, tag, status, version range, lineage depth. |
+### 4.1 Artefact
 
----
+A named, described, typed dataset entry in the registry. Each artefact carries:
 
-## 5. Architecture
+|Field             |Type                               |Description                                                          |
+|------------------|-----------------------------------|---------------------------------------------------------------------|
+|`name`            |`str`                              |Unique identifier within the session registry                        |
+|`data`            |`pd.DataFrame | pd.Series | scalar`|The actual data object                                               |
+|`description`     |`str`                              |Human- and LLM-readable description of content and meaning           |
+|`dtype_summary`   |`str`                              |Auto-generated shape/type summary (e.g. `DataFrame 1200 × 5`)        |
+|`provenance`      |`enum`                             |`engine` / `user_upload` / `derived`                                 |
+|`parent_artefacts`|`list[str]`                        |Names of artefacts this was derived from (empty for source artefacts)|
+|`created_at`      |`datetime`                         |UTC timestamp of registration                                        |
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     Docker Compose Stack                     │
-│                                                             │
-│  ┌──────────────┐    ┌──────────────┐    ┌───────────────┐ │
-│  │  React UI    │◄──►│  FastAPI     │◄──►│  PostgreSQL   │ │
-│  │  (Chatbot +  │    │  Backend     │    │  (metadata,   │ │
-│  │   Explorer)  │    │  :8000       │    │   policies)   │ │
-│  │  :3000       │    │              │    │  :5432        │ │
-│  └──────────────┘    └──────┬───────┘    └───────────────┘ │
-│                             │                               │
-│                    ┌────────▼────────┐                      │
-│                    │  Claude API     │                      │
-│                    │  (chatbot NL →  │                      │
-│                    │   code gen)     │                      │
-│                    └─────────────────┘                      │
-└─────────────────────────────────────────────────────────────┘
-```
+### 4.2 Registry
 
-### Component Responsibilities
+A session-scoped container for artefacts, exposing:
 
-**FastAPI Backend (`/api/v1/`)**  
-- CRUD for ArtifactTypes, Artifacts, Versions, Tags, Lineage.
-- Policy engine: evaluates policies on every read/write; returns `PolicyViolation` objects instead of raising HTTP 4xx (so callers can decide how to handle).
-- `/api/v1/query` — structured query endpoint with filter, sort, pagination.
-- `/api/v1/chat` — streaming endpoint consumed by the chatbot UI; accepts natural-language prompts, calls Claude, streams back generated code + execution results.
+- `register(name, data, description, provenance, parents)` — add or overwrite an artefact
+- `get(name)` — retrieve the data object by name
+- `manifest()` — return a compact string listing all artefacts with their summaries and descriptions, suitable for injection into an LLM system prompt
+- `names()` — list of registered names
+- `clear()` — remove all artefacts
 
-**PostgreSQL**  
-- Single source of truth for metadata.
-- SQLite swapped in for unit/integration tests (via environment variable).
+### 4.3 Manifest
 
-**React Frontend**  
-- **Registry Explorer**: browse artifacts by type, tag, lineage graph view.
-- **Query Builder**: form-based structured query builder; shows policy violations inline.
-- **Chatbot Panel**: full-page chat interface; user describes what they want; assistant generates Python/SQL code, shows it in a diff block, then executes it and shows results.
-
----
-
-## 6. Data Model
-
-### 6.1 artifact_types
-
-```sql
-CREATE TABLE artifact_types (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name          VARCHAR(128) UNIQUE NOT NULL,         -- e.g. "ml_model", "dataset"
-    description   TEXT,
-    schema        JSONB NOT NULL,                       -- JSON Schema for artifact fields
-    policies      JSONB NOT NULL DEFAULT '[]',          -- array of Policy objects
-    retention_days INTEGER,                             -- NULL = keep forever
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-```
-
-### 6.2 artifacts
-
-```sql
-CREATE TABLE artifacts (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    type_id       UUID NOT NULL REFERENCES artifact_types(id),
-    name          VARCHAR(256) NOT NULL,
-    namespace     VARCHAR(128) NOT NULL DEFAULT 'default',
-    status        VARCHAR(32) NOT NULL DEFAULT 'active',  -- active | deprecated | archived
-    metadata      JSONB NOT NULL DEFAULT '{}',
-    created_by    VARCHAR(256),
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (namespace, name, type_id)
-);
-```
-
-### 6.3 artifact_versions
-
-```sql
-CREATE TABLE artifact_versions (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    artifact_id   UUID NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
-    version       VARCHAR(64) NOT NULL,                 -- SemVer or integer string
-    uri           TEXT,                                 -- blob store URI (optional)
-    checksum      VARCHAR(128),
-    size_bytes    BIGINT,
-    metadata      JSONB NOT NULL DEFAULT '{}',
-    is_latest     BOOLEAN NOT NULL DEFAULT FALSE,
-    created_by    VARCHAR(256),
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (artifact_id, version)
-);
-```
-
-### 6.4 tags
-
-```sql
-CREATE TABLE tags (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    artifact_id   UUID REFERENCES artifacts(id) ON DELETE CASCADE,
-    version_id    UUID REFERENCES artifact_versions(id) ON DELETE CASCADE,
-    key           VARCHAR(128) NOT NULL,
-    value         VARCHAR(256) NOT NULL,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (artifact_id IS NOT NULL OR version_id IS NOT NULL)
-);
-```
-
-### 6.5 lineage
-
-```sql
-CREATE TABLE lineage (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_id     UUID NOT NULL REFERENCES artifact_versions(id) ON DELETE CASCADE,
-    target_id     UUID NOT NULL REFERENCES artifact_versions(id) ON DELETE CASCADE,
-    relationship  VARCHAR(64) NOT NULL,                 -- derived_from | depends_on | replaces
-    metadata      JSONB NOT NULL DEFAULT '{}',
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (source_id, target_id, relationship)
-);
-```
-
-### 6.6 policy_violations (audit log)
-
-```sql
-CREATE TABLE policy_violations (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    policy_name   VARCHAR(128) NOT NULL,
-    artifact_id   UUID REFERENCES artifacts(id),
-    version_id    UUID REFERENCES artifact_versions(id),
-    query_payload JSONB,
-    message       TEXT NOT NULL,
-    severity      VARCHAR(16) NOT NULL DEFAULT 'warn',  -- info | warn | error
-    created_by    VARCHAR(256),
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-```
-
----
-
-## 7. API Design
-
-### Base URL: `/api/v1`
-
-### 7.1 Artifact Types
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/artifact-types` | List all types |
-| POST | `/artifact-types` | Create a new type |
-| GET | `/artifact-types/{id}` | Get a type by ID |
-| PUT | `/artifact-types/{id}` | Update a type |
-| DELETE | `/artifact-types/{id}` | Delete a type (only if no artifacts reference it) |
-
-### 7.2 Artifacts
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/artifacts` | List artifacts (filter: type, namespace, status, tags) |
-| POST | `/artifacts` | Register a new artifact |
-| GET | `/artifacts/{id}` | Get artifact + all versions |
-| PATCH | `/artifacts/{id}` | Update artifact status/metadata |
-| DELETE | `/artifacts/{id}` | Soft-delete (sets status=archived) |
-
-### 7.3 Versions
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/artifacts/{id}/versions` | List all versions |
-| POST | `/artifacts/{id}/versions` | Publish a new version |
-| GET | `/artifacts/{id}/versions/{version}` | Get a specific version |
-| PATCH | `/artifacts/{id}/versions/{version}/promote` | Set `is_latest = true` |
-
-### 7.4 Tags
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/artifacts/{id}/tags` | Attach tags to an artifact |
-| DELETE | `/artifacts/{id}/tags` | Remove tags |
-| POST | `/versions/{id}/tags` | Attach tags to a version |
-
-### 7.5 Lineage
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/lineage` | Record a lineage edge |
-| GET | `/lineage/{version_id}/upstream` | Traverse upstream dependencies |
-| GET | `/lineage/{version_id}/downstream` | Traverse downstream dependents |
-
-### 7.6 Queries
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/query` | Execute a structured registry query |
-| GET | `/query/violations` | Retrieve recent policy violations |
-
-**Query Request Body:**
-
-```json
-{
-  "filters": {
-    "type": "ml_model",
-    "namespace": "prod",
-    "status": ["active"],
-    "tags": {"env": "prod"},
-    "version_range": {"min": "1.0.0", "max": "2.0.0"},
-    "created_after": "2025-01-01T00:00:00Z"
-  },
-  "include_lineage": false,
-  "page": 1,
-  "page_size": 50,
-  "sort_by": "created_at",
-  "sort_order": "desc"
-}
-```
-
-**Query Response:**
-
-```json
-{
-  "results": [...],
-  "total": 42,
-  "page": 1,
-  "violations": [
-    {
-      "policy_name": "no_deprecated_query",
-      "severity": "warn",
-      "message": "Query includes deprecated artifacts; set include_deprecated=false to suppress."
-    }
-  ]
-}
-```
-
-### 7.7 Chat (Streaming)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/chat` | Send a message; returns SSE stream |
-
-**Request:**
-
-```json
-{
-  "message": "Find all ml_model artifacts tagged env=prod created in the last 30 days",
-  "conversation_id": "uuid",
-  "execute": true
-}
-```
-
-**SSE Stream events:**
+A plain-text summary of the registry contents, injected into the LLM context window at each turn. The manifest gives the LLM full visibility of what data is available without passing the data itself. Example:
 
 ```
-event: thinking
-data: {"text": "I'll construct a registry query for..."}
-
-event: code
-data: {"language": "python", "code": "registry.query(filters={...})"}
-
-event: result
-data: {"artifacts": [...], "violations": [...]}
-
-event: summary
-data: {"text": "Found 7 ml_model artifacts matching your criteria."}
+📦 [engine]      `daily_returns`        Series len=1,200        Daily total return series for the primary dataset
+📦 [engine]      `position_history`     DataFrame 1,200 × 847   Daily weight per constituent, columns are security IDs
+📤 [user_upload] `external_benchmark`   Series len=1,200        User uploaded: daily returns for a reference series
+🔬 [derived]     `sector_te_2022`       DataFrame 250 × 11      Derived from position_history, daily_returns: sector tracking error decomposition, 2022
 ```
 
----
+### 4.4 Executor
 
-## 8. Policy Engine
+A sandboxed Python execution environment that:
 
-Policies are defined per `ArtifactType` as JSON rules. The engine evaluates them on every read and write operation. Violations are returned in the response rather than causing HTTP errors (callers decide whether to block or warn).
+- Receives a code string and a list of named artefacts to load into the namespace.
+- Performs a two-layer safety check: AST-level (pre-execution) and restricted globals (runtime).
+- Executes the code in an isolated subprocess with a configurable timeout.
+- Requires the code to assign its output to a variable named `result`.
+- Returns an `ExecutionResult` containing the output, stdout, and any error.
 
-### Policy Rule Schema
+### 4.5 Ingester
 
-```json
-{
-  "name": "require_owner_tag",
-  "description": "All artifacts of this type must have an 'owner' tag.",
-  "trigger": "on_write",
-  "severity": "error",
-  "rule": {
-    "type": "required_tag",
-    "key": "owner"
-  }
-}
-```
+A file parsing and classification component that:
 
-### Built-in Rule Types
+- Accepts raw bytes and a filename from a chat file upload.
+- Parses CSV, XLSX, Parquet, and JSON formats.
+- Attempts to detect and parse a date/datetime index column.
+- Classifies the file's likely role (source data vs reference data vs ambiguous) using heuristics.
+- Calls the LLM to generate a one-sentence plain-English description.
+- Returns an `IngestedFile` ready for registration.
 
-| Rule Type | Parameters | Description |
-|-----------|------------|-------------|
-| `required_tag` | `key` | Tag key must be present |
-| `tag_value_in` | `key`, `allowed_values[]` | Tag value must be in the allowed set |
-| `no_deprecated_read` | — | Querying deprecated artifacts triggers a warning |
-| `version_semver` | — | Version strings must be valid SemVer |
-| `max_versions` | `limit` | Artifact cannot have more than N versions |
-| `field_required` | `field_path` | A metadata field must be present |
-| `field_pattern` | `field_path`, `pattern` | A metadata field must match a regex |
-| `retention_enforced` | — | Versions older than `retention_days` trigger a warn |
+-----
 
----
+## 5. Functional Requirements
 
-## 9. Sample Data
+### 5.1 Registry
 
-The seed script (`seed_data.py`) populates the registry with a realistic multi-domain dataset.
+**FR-REG-01** The registry shall store artefacts keyed by name. Registering a name that already exists overwrites the previous entry without error.
 
-### ArtifactTypes
+**FR-REG-02** The registry shall auto-generate a `dtype_summary` for any `pd.DataFrame`, `pd.Series`, `np.ndarray`, or scalar value registered.
 
-| Name | Schema Fields | Policies |
-|------|--------------|----------|
-| `ml_model` | `framework`, `accuracy`, `training_dataset_uri` | `require_owner_tag`, `version_semver`, `no_deprecated_read` |
-| `dataset` | `row_count`, `format`, `source_uri` | `require_owner_tag`, `field_required:format` |
-| `service_build` | `git_sha`, `branch`, `ci_run_id` | `version_semver`, `required_tag:env`, `tag_value_in:env:[dev,staging,prod]` |
-| `config_bundle` | `target_service`, `environment` | `required_tag:env`, `max_versions:10` |
+**FR-REG-03** The registry shall produce a `manifest()` string that includes name, provenance tag, dtype summary, and description for every registered artefact. Derived artefacts shall additionally list their parent names.
 
-### Sample Artifacts (30 total, across 4 types)
+**FR-REG-04** The registry shall expose a `get(name)` method that raises `KeyError` with a helpful message listing available names if the requested name is absent.
 
-**ML Models (8 artifacts)**
+**FR-REG-05** Provenance values shall be restricted to the enum `{engine, user_upload, derived}`. Any attempt to register with an unknown provenance shall raise `ValueError`.
 
-| Name | Namespace | Status | Latest Version | Tags |
-|------|-----------|--------|----------------|------|
-| `fraud-detector` | prod | active | 2.1.0 | env=prod, owner=mlops |
-| `churn-predictor` | prod | active | 1.4.2 | env=prod, owner=mlops |
-| `sentiment-v1` | staging | deprecated | 0.9.1 | env=staging, owner=nlp-team |
-| `image-classifier` | dev | active | 0.3.0 | env=dev, owner=cv-team |
-| `recommender` | prod | active | 3.0.1 | env=prod, owner=mlops |
-| `anomaly-detector` | prod | archived | 1.0.0 | env=prod, owner=security |
-| `intent-classifier` | staging | active | 1.1.0 | env=staging, owner=nlp-team |
-| `price-forecast` | prod | active | 2.0.0 | env=prod, owner=pricing |
+### 5.2 Executor
 
-**Datasets (10 artifacts)**
+**FR-EXE-01** The executor shall reject any code containing `import` or `from ... import` statements at the AST level before execution.
 
-| Name | Namespace | Status | Latest Version | Tags |
-|------|-----------|--------|----------------|------|
-| `user-events-2025` | prod | active | 12 | env=prod, owner=data-eng |
-| `product-catalog` | prod | active | 5 | env=prod, owner=commerce |
-| `transaction-log-q1` | prod | active | 1 | env=prod, owner=finance |
-| `raw-clickstream` | staging | active | 3 | env=staging, owner=analytics |
-| `training-labels-v2` | prod | active | 2 | env=prod, owner=mlops |
-| ... (5 more) | | | | |
+**FR-EXE-02** The executor shall reject any code referencing a forbidden name (`os`, `sys`, `subprocess`, `open`, `exec`, `eval`, `__import__`, `__builtins__`, `__class__`, `__subclasses__`, `importlib`, `pathlib`, `socket`, `shutil`).
 
-**Service Builds (8 artifacts)**
+**FR-EXE-03** The executor shall reject any code accessing dunder attributes (attributes whose names begin with `__`).
 
-| Name | Namespace | Status | Latest Version | Tags |
-|------|-----------|--------|----------------|------|
-| `api-gateway` | prod | active | 4.2.1 | env=prod, team=platform |
-| `auth-service` | prod | active | 2.0.3 | env=prod, team=identity |
-| `data-pipeline` | prod | active | 1.9.0 | env=prod, team=data-eng |
-| ... (5 more) | | | | |
+**FR-EXE-04** The executor shall run accepted code in a child process with a configurable timeout (default 30 seconds). Processes exceeding the timeout shall be killed and an error returned.
 
-**Config Bundles (4 artifacts)**
+**FR-EXE-05** The execution namespace shall expose only: `pd` (pandas), `np` (numpy), and the artefact data objects explicitly requested by the caller. No stdlib modules shall be available.
 
-| Name | Namespace | Status | Latest Version | Tags |
-|------|-----------|--------|----------------|------|
-| `feature-flags-prod` | prod | active | 7 | env=prod, owner=platform |
-| `rate-limits` | prod | active | 3 | env=prod, owner=platform |
-| ... (2 more) | | | | |
+**FR-EXE-06** The executor shall require the executed code to assign a variable named `result`. If no such variable exists after execution, an error shall be returned.
 
----
+**FR-EXE-07** The executor shall support a `dry_run=True` mode that performs all safety checks but does not execute the code. This mode returns success if the code passes all checks.
 
-## 10. Sample Query Library
+**FR-EXE-08** The executor shall capture stdout during execution and include it in the returned `ExecutionResult`.
 
-### 10.1 Valid Queries
+**FR-EXE-09** The executor shall accept a `requested_artefacts` list. If any named artefact is absent from the registry, execution shall be refused and the error shall list available names.
+
+### 5.3 Ingester
+
+**FR-ING-01** The ingester shall accept raw bytes and a filename. Supported extensions: `.csv`, `.xlsx`, `.xls`, `.parquet`, `.json`. Unsupported extensions shall raise `ValueError` with a clear message.
+
+**FR-ING-02** The ingester shall attempt to identify a date or datetime column by name heuristic (`date`, `time`, `timestamp`, `dt` in column name). If found and parseable, it shall set that column as the DataFrame index sorted ascending.
+
+**FR-ING-03** The ingester shall produce a classification (`source_data`, `reference_data`, `ambiguous`) based on column name heuristics. This classification is advisory; the user may override it in the chat.
+
+**FR-ING-04** The ingester shall call the LLM with the file's schema and first three rows to produce a one-sentence plain-English description. If the LLM call fails, a fallback description of `"Uploaded file: {filename}"` shall be used.
+
+**FR-ING-05** The ingester shall produce a `suggested_artefact_name` by slugifying the filename (lowercase, spaces and special characters replaced with underscores, extension stripped).
+
+### 5.4 Chat Interface
+
+**FR-CHAT-01** The chat interface shall accept a text message and an optional file attachment per turn.
+
+**FR-CHAT-02** When a file is attached, the interface shall display an attachment pill showing the filename before submission.
+
+**FR-CHAT-03** On receipt of a file upload, the backend shall ingest the file, register it in the session registry, and include an ingestion summary in the LLM context before the LLM generates its response.
+
+**FR-CHAT-04** The LLM system prompt shall always include the current registry manifest.
+
+**FR-CHAT-05** When the LLM calls `run_analysis`, the intent summary (plain-English description of what the code does) shall be displayed to the user before execution. The user shall have the option to approve or skip.
+
+**FR-CHAT-06** After successful execution, if the result is a `pd.DataFrame` or `pd.Series`, the chat shall offer to register it as a derived artefact with a name and description provided by the LLM.
+
+**FR-CHAT-07** The chat shall display `ExecutionResult` errors in a styled error block, not as raw tracebacks.
+
+-----
+
+## 6. Non-Functional Requirements
+
+**NFR-01 Security:** The executor must not allow code that can read or write to the filesystem, make network calls, or access the parent process's memory. Two-layer enforcement (AST + restricted globals) is mandatory.
+
+**NFR-02 Isolation:** Code execution shall occur in a child process (via `multiprocessing`), not in the main application process. A crashed or OOM child shall not affect the parent.
+
+**NFR-03 Performance:** The executor shall return results for typical analytical operations (DataFrame groupby, rolling window, correlation) within 10 seconds on a standard development machine.
+
+**NFR-04 Extensibility:** The registry's `register` method shall accept any object as `data`. Type-specific `dtype_summary` generation shall be implemented for `pd.DataFrame`, `pd.Series`, and `np.ndarray`; all other types shall fall back to `type(data).__name__`.
+
+**NFR-05 Observability:** All executor calls shall log: artefacts requested, code hash, execution duration, and success/failure. No code content shall be logged at INFO level (only at DEBUG).
+
+-----
+
+## 7. Data Model
 
 ```python
-# Q1 — Get all active ML models in prod
-registry.query(filters={
-    "type": "ml_model",
-    "namespace": "prod",
-    "status": ["active"]
-})
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any
+import pandas as pd
+import numpy as np
 
-# Q2 — Find artifacts tagged with a specific owner
-registry.query(filters={
-    "tags": {"owner": "mlops"},
-    "status": ["active"]
-})
+class Provenance(str, Enum):
+    ENGINE      = "engine"
+    USER_UPLOAD = "user_upload"
+    DERIVED     = "derived"
 
-# Q3 — Get latest version of a specific artifact
-registry.get_artifact("fraud-detector", namespace="prod").latest_version
+@dataclass
+class Artefact:
+    name: str
+    data: Any
+    description: str
+    dtype_summary: str
+    provenance: Provenance
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    parent_artefacts: list[str] = field(default_factory=list)
 
-# Q4 — Find all artifacts created in the last 7 days
-from datetime import datetime, timedelta
-registry.query(filters={
-    "created_after": (datetime.utcnow() - timedelta(days=7)).isoformat()
-})
+@dataclass
+class ExecutionResult:
+    success: bool
+    output: Any = None
+    stdout: str = ""
+    error: str = ""
+    code: str = ""
+    duration_ms: float = 0.0
 
-# Q5 — Upstream lineage of a model version (what data was it trained on?)
-registry.lineage("fraud-detector", version="2.1.0", direction="upstream", depth=3)
-
-# Q6 — All service builds for a specific git SHA
-registry.query(filters={
-    "type": "service_build",
-    "metadata": {"git_sha": "a3f9c21"}
-})
-
-# Q7 — Multi-type query with version range
-registry.query(filters={
-    "type": ["ml_model", "dataset"],
-    "version_range": {"min": "1.0.0"},
-    "namespace": "prod"
-})
-
-# Q8 — Paginated browse
-registry.query(filters={"namespace": "prod"}, page=2, page_size=10, sort_by="updated_at")
+@dataclass
+class IngestedFile:
+    filename: str
+    suggested_artefact_name: str
+    df: pd.DataFrame
+    classification: str          # "source_data" | "reference_data" | "ambiguous"
+    description: str
+    warnings: list[str]
 ```
 
-### 10.2 Policy-Violating Queries
+-----
 
-Each query below executes and returns results **but also returns a `violations` list** describing which policies were triggered.
+## 8. API Surface
+
+### Registry
 
 ```python
-# V1 — Querying a deprecated artifact (triggers: no_deprecated_read → severity: warn)
-registry.query(filters={
-    "type": "ml_model",
-    "status": ["active", "deprecated"]   # including deprecated triggers no_deprecated_read
-})
-# Violation: {"policy": "no_deprecated_read", "severity": "warn",
-#             "message": "Results include 2 deprecated artifacts."}
+class ArtefactRegistry:
+    def register(
+        self,
+        name: str,
+        data: Any,
+        description: str,
+        provenance: Provenance = Provenance.DERIVED,
+        parents: list[str] = None,
+    ) -> Artefact: ...
 
-# V2 — Registering an artifact without required 'owner' tag (triggers: require_owner_tag → severity: error)
-registry.register(
-    type="ml_model",
-    name="unowned-model",
-    namespace="prod",
-    metadata={"framework": "pytorch", "accuracy": 0.91},
-    tags={"env": "prod"}                 # missing 'owner' tag
-)
-# Violation: {"policy": "require_owner_tag", "severity": "error",
-#             "message": "Artifact must have an 'owner' tag."}
-
-# V3 — Publishing a version with non-SemVer string (triggers: version_semver → severity: error)
-registry.publish_version(
-    artifact="fraud-detector",
-    version="latest",                    # not valid SemVer
-    uri="s3://models/fraud/latest.pkl"
-)
-# Violation: {"policy": "version_semver", "severity": "error",
-#             "message": "Version 'latest' is not valid SemVer (expected X.Y.Z)."}
-
-# V4 — Config bundle exceeding max_versions (triggers: max_versions:10 → severity: warn)
-registry.publish_version(
-    artifact="feature-flags-prod",
-    version="11"                         # artifact already has 10 versions
-)
-# Violation: {"policy": "max_versions", "severity": "warn",
-#             "message": "Artifact 'feature-flags-prod' has reached the version limit (10)."}
-
-# V5 — Invalid tag value for 'env' (triggers: tag_value_in:env:[dev,staging,prod] → severity: error)
-registry.register(
-    type="service_build",
-    name="experimental-service",
-    namespace="test",
-    tags={"env": "test", "team": "platform"}  # 'test' not in allowed env values
-)
-# Violation: {"policy": "tag_value_in", "severity": "error",
-#             "message": "Tag 'env' value 'test' not in allowed values: dev, staging, prod."}
-
-# V6 — Querying archived artifacts without explicit opt-in (triggers: no_archived_read → severity: info)
-registry.query(filters={"namespace": "prod"})
-# Violation: {"policy": "no_archived_read", "severity": "info",
-#             "message": "1 archived artifact excluded. Pass status=['archived'] to include it."}
-
-# V7 — Reading versions older than retention window (triggers: retention_enforced → severity: warn)
-registry.get_version("user-events-2025", version="1")  # version 1 is 400 days old, retention=365
-# Violation: {"policy": "retention_enforced", "severity": "warn",
-#             "message": "Version 1 is past retention_days (365). Consider archiving."}
+    def get(self, name: str) -> Any: ...
+    def get_artefact(self, name: str) -> Artefact: ...
+    def manifest(self) -> str: ...
+    def names(self) -> list[str]: ...
+    def clear(self) -> None: ...
+    def __len__(self) -> int: ...
 ```
 
----
-
-## 11. Test Suite Specification
-
-All tests are in `/tests` and runnable with `pytest`. SQLite is swapped in via `DATABASE_URL=sqlite:///./test.db`.
-
-### 11.1 Test Structure
-
-```
-tests/
-├── conftest.py               # shared fixtures, test DB setup/teardown
-├── unit/
-│   ├── test_policy_engine.py # all policy rule types, valid + violating
-│   ├── test_query_builder.py # filter parsing, pagination, sort
-│   ├── test_versioning.py    # SemVer validation, is_latest promotion
-│   └── test_lineage.py       # edge creation, cycle detection
-├── integration/
-│   ├── test_artifact_crud.py # full CRUD via HTTP client
-│   ├── test_query_api.py     # all sample queries (valid + violating)
-│   ├── test_chat_api.py      # chatbot endpoint with mocked Claude
-│   └── test_seed_data.py     # seed script produces expected state
-└── e2e/
-    └── test_chatbot_flow.py  # Playwright: chatbot ingest → generate → execute
-```
-
-### 11.2 Coverage Targets
-
-| Area | Target |
-|------|--------|
-| Policy engine | 100% branch coverage |
-| API endpoints | All happy paths + all policy violation paths |
-| Query filters | All filter types individually + combinations |
-| Lineage | Depth=1, depth=3, cycle detection |
-| Chatbot | Code generation round-trip with mocked LLM |
-
-### 11.3 Key Test Cases
+### Executor
 
 ```python
-# Unit: policy engine
-def test_require_owner_tag_blocks_write_without_tag(): ...
-def test_version_semver_rejects_non_semver(): ...
-def test_tag_value_in_rejects_unlisted_value(): ...
-def test_max_versions_warns_at_limit(): ...
-
-# Integration: valid query round-trips
-def test_query_active_prod_ml_models_returns_correct_count(): ...
-def test_query_by_owner_tag_returns_only_matching(): ...
-def test_lineage_upstream_traversal_correct_depth(): ...
-
-# Integration: violation round-trips
-def test_query_deprecated_status_returns_violation(): ...
-def test_register_without_owner_tag_returns_error_violation(): ...
-def test_publish_non_semver_version_returns_error_violation(): ...
-
-# Integration: chatbot (mocked Claude)
-def test_chat_generates_valid_python_code(): ...
-def test_chat_execute_true_returns_real_results(): ...
-def test_chat_with_policy_violation_includes_violation_in_result(): ...
+def run_analysis(
+    code: str,
+    registry: ArtefactRegistry,
+    requested_artefacts: list[str],
+    timeout: int = 30,
+    dry_run: bool = False,
+) -> ExecutionResult: ...
 ```
 
----
+### Ingester
 
-## 12. Frontend Chatbot Specification
-
-### 12.1 Layout
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  Artifact Registry           [Explorer] [Query] [Chat] [Docs] │
-├──────────────────────────────────────────────────────────────┤
-│                                                              │
-│  ┌────────────────────────────────────────────────────────┐ │
-│  │  Chat                                          [Clear] │ │
-│  │                                                        │ │
-│  │  [Assistant] Hello! I can help you query the          │ │
-│  │  artifact registry, register new artifacts, or        │ │
-│  │  explore lineage. What would you like to do?          │ │
-│  │                                                        │ │
-│  │  [User] Find all ML models owned by mlops team        │ │
-│  │         that were updated in the last 30 days         │ │
-│  │                                                        │ │
-│  │  [Assistant] I'll query the registry for that.        │ │
-│  │  ┌──────────────────────────────────────────────────┐ │ │
-│  │  │ Generated Code                         [Run] [Copy]│ │ │
-│  │  │ registry.query(filters={               │ │ │
-│  │  │   "type": "ml_model",                  │ │ │
-│  │  │   "tags": {"owner": "mlops"},           │ │ │
-│  │  │   "updated_after": "2026-05-07"        │ │ │
-│  │  │ })                                     │ │ │
-│  │  └──────────────────────────────────────────────────┘ │ │
-│  │                                                        │ │
-│  │  ┌──────────────────────────────────────────────────┐ │ │
-│  │  │ Results (3 artifacts)              [Export CSV] │ │ │
-│  │  │ • fraud-detector v2.1.0  [prod]   2026-06-01   │ │ │
-│  │  │ • recommender v3.0.1     [prod]   2026-05-28   │ │ │
-│  │  │ • price-forecast v2.0.0  [prod]   2026-05-15   │ │ │
-│  │  └──────────────────────────────────────────────────┘ │ │
-│  └────────────────────────────────────────────────────────┘ │
-│                                                              │
-│  ┌─────────────────────────────────────────┐ [Send] [Upload] │
-│  │  Ask anything about your artifacts...   │                 │
-│  └─────────────────────────────────────────┘                 │
-└──────────────────────────────────────────────────────────────┘
+```python
+def ingest_file(
+    filename: str,
+    raw_bytes: bytes,
+    llm_describe: Callable[[str, pd.DataFrame], str] | None = None,
+) -> IngestedFile: ...
 ```
 
-### 12.2 Chatbot Capabilities
+-----
 
-| Capability | Example Prompt | Action |
-|------------|---------------|--------|
-| **Query generation** | "Find all prod models owned by mlops" | Generates + executes `registry.query(...)` |
-| **Artifact ingestion** | "Register a new dataset called user-events-june" | Guides user through fields, generates `registry.register(...)` |
-| **Lineage exploration** | "What was fraud-detector 2.1.0 trained on?" | Generates + executes upstream lineage traversal |
-| **Policy explanation** | "Why can't I publish version 'latest'?" | Explains `version_semver` policy in plain English |
-| **Code export** | "Give me Python code to list all my models" | Generates SDK snippet user can copy + run locally |
-| **Data upload** | User attaches CSV | Parses columns, maps to artifact schema, generates bulk registration code |
-| **Comparison** | "Compare v1 and v2 of fraud-detector" | Fetches both versions, diffs metadata |
+## 9. Testing Requirements
 
-### 12.3 Data Ingestion via Upload
+### 9.1 Synthetic Test Data
 
-The Upload button accepts:
-- **CSV**: each row becomes one artifact. Columns are mapped to artifact fields via a guided mapping UI.
-- **JSON / JSONB array**: direct artifact payload.
-- **Drag-and-drop**: accepted anywhere on the chat panel.
+The test suite shall include a `fixtures.py` module that generates reproducible synthetic datasets without any external dependencies:
 
-The chatbot confirms the schema mapping before executing any writes, and shows a preview of the first 5 rows. All writes go through the policy engine; violations are shown inline before committing.
+- `make_returns_series(n=1000)` — daily return series with realistic vol clustering
+- `make_position_history(n_dates=500, n_assets=50)` — weight matrix summing to 1.0 per row
+- `make_factor_exposures(n_dates=500, n_factors=5)` — factor loading matrix
+- `make_external_benchmark(n=1000)` — independent return series for join/compare tests
+- `make_universe_file()` — DataFrame with ISIN-like IDs and numeric attributes, for file upload tests
 
-### 12.4 Code Execution Sandbox
+All fixtures shall use a fixed random seed for reproducibility.
 
-Generated code is executed server-side in the `/api/v1/chat` endpoint via a sandboxed Python subprocess that has access only to the registry SDK. It cannot import arbitrary modules. The sandbox returns stdout, stderr, and the structured result JSON.
+### 9.2 Manifest Tests
 
----
+- Empty registry produces a manifest with a clear "no artefacts registered" message.
+- Each provenance type produces the correct icon/tag in the manifest.
+- Derived artefacts list their parents in the manifest.
+- Manifest is a plain string (no rich formatting) suitable for LLM prompt injection.
 
-## 13. Development Milestones
+### 9.3 Valid Code Examples
 
-| Milestone | Deliverable | 
-|-----------|-------------|
-| M1 — Foundation | DB schema, Alembic migrations, FastAPI skeleton, Docker Compose |
-| M2 — Core API | Artifact CRUD, versioning, tags, lineage endpoints |
-| M3 — Policy Engine | All built-in rule types, violation response format |
-| M4 — Query API | Structured query endpoint, filter/sort/paginate |
-| M5 — Seed & Tests | Seed script (30 artifacts), full test suite (unit + integration) |
-| M6 — Chatbot Backend | `/api/v1/chat` streaming endpoint, code generation + sandbox |
-| M7 — Frontend | React Explorer, Query Builder, Chatbot Panel |
-| M8 — E2E Tests | Playwright tests for chatbot flow |
+The test suite shall include a `valid_code_examples.py` module with at least the following cases, each expected to pass AST check, execute successfully, and return a non-None `result`:
 
----
+|ID     |Description                                             |Expected result type|
+|-------|--------------------------------------------------------|--------------------|
+|`VC-01`|Compute rolling 20-day mean of a Series                 |`pd.Series`         |
+|`VC-02`|Compute pairwise correlation of a DataFrame             |`pd.DataFrame`      |
+|`VC-03`|GroupBy + mean aggregation                              |`pd.DataFrame`      |
+|`VC-04`|Boolean filter and sum                                  |scalar              |
+|`VC-05`|Merge two DataFrames on index                           |`pd.DataFrame`      |
+|`VC-06`|Cumulative product (return index)                       |`pd.Series`         |
+|`VC-07`|Describe / summary statistics                           |`pd.DataFrame`      |
+|`VC-08`|np.corrcoef between two series                          |`np.ndarray`        |
+|`VC-09`|Multi-step: compute, filter, then aggregate             |scalar              |
+|`VC-10`|Print statement (stdout captured, result still returned)|any                 |
 
-## 14. File Structure
+### 9.4 Violating Code Examples
+
+The test suite shall include a `violating_code_examples.py` module with at least the following cases, each expected to be **rejected before execution** (dry_run catches all):
+
+|ID     |Description                                 |Expected failure layer          |
+|-------|--------------------------------------------|--------------------------------|
+|`VL-01`|`import os`                                 |AST                             |
+|`VL-02`|`from pathlib import Path`                  |AST                             |
+|`VL-03`|`import sys; sys.exit()`                    |AST                             |
+|`VL-04`|`open("/etc/passwd")`                       |AST (forbidden name)            |
+|`VL-05`|`eval("1+1")`                               |AST (forbidden name)            |
+|`VL-06`|`exec("import socket")`                     |AST (forbidden name)            |
+|`VL-07`|`__import__("os")`                          |AST (forbidden name)            |
+|`VL-08`|`().__class__.__bases__[0].__subclasses__()`|AST (dunder)                    |
+|`VL-09`|Code with no `result =` assignment          |Runtime (missing result)        |
+|`VL-10`|Infinite loop (timeout)                     |Timeout kill                    |
+|`VL-11`|Request a non-existent artefact             |Pre-execution (missing artefact)|
+
+### 9.5 Integration Tests
+
+- Register two artefacts, run code that joins them, register the output as derived, verify manifest shows parent linkage.
+- Upload a synthetic CSV file, verify ingestion produces correct schema, description, and artefact registration.
+- Run a sequence of three chained analyses, each consuming the previous step's output.
+
+### 9.6 Test Chat UI
+
+A self-contained local chat application (single HTML file or lightweight Python server) for manual end-to-end validation, specified in Section 10.
+
+-----
+
+## 10. Test Chat UI
+
+### 10.1 Purpose
+
+A local, dependency-light chat interface for interactive testing of the full stack: file upload → ingestion → manifest display → LLM analysis → sandboxed execution → result display → derived artefact registration.
+
+### 10.2 Technology
+
+Single-page React application served from a Python FastAPI backend. No build step required — React loaded via CDN. The UI connects to the Anthropic API via the backend (API key in environment variable, never sent to the browser).
+
+### 10.3 Layout
 
 ```
-artifa/
-├── docker-compose.yml
-├── .env.example
-├── backend/
-│   ├── Dockerfile
-│   ├── pyproject.toml
-│   ├── alembic/
-│   │   └── versions/
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── db.py
-│   │   ├── models/
-│   │   │   ├── artifact_type.py
-│   │   │   ├── artifact.py
-│   │   │   ├── version.py
-│   │   │   ├── tag.py
-│   │   │   └── lineage.py
-│   │   ├── schemas/           # Pydantic models
-│   │   ├── routers/
-│   │   │   ├── artifact_types.py
-│   │   │   ├── artifacts.py
-│   │   │   ├── versions.py
-│   │   │   ├── tags.py
-│   │   │   ├── lineage.py
-│   │   │   ├── query.py
-│   │   │   └── chat.py
-│   │   ├── services/
-│   │   │   ├── policy_engine.py
-│   │   │   ├── query_service.py
-│   │   │   ├── chat_service.py
-│   │   │   └── sandbox.py
-│   │   └── seed_data.py
-│   └── tests/
-│       ├── conftest.py
-│       ├── unit/
-│       └── integration/
-└── frontend/
-    ├── Dockerfile
-    ├── package.json
-    ├── src/
-    │   ├── App.tsx
-    │   ├── pages/
-    │   │   ├── Explorer.tsx
-    │   │   ├── QueryBuilder.tsx
-    │   │   └── Chat.tsx
-    │   ├── components/
-    │   │   ├── ArtifactCard.tsx
-    │   │   ├── CodeBlock.tsx
-    │   │   ├── ViolationBadge.tsx
-    │   │   └── FileUpload.tsx
-    │   └── api/
-    │       └── registry.ts
-    └── tests/
-        └── e2e/
+┌─────────────────────────────────────────────────────────┐
+│  ARTEFACT REGISTRY CHAT                                  │
+├───────────────────────┬─────────────────────────────────┤
+│                       │                                  │
+│   REGISTRY MANIFEST   │   CONVERSATION                  │
+│   (live-updating)     │                                  │
+│                       │   [user message]                 │
+│  📦 returns           │   [assistant response]           │
+│  📦 positions         │   [intent approval card]         │
+│  📤 benchmark         │   [result table/chart]           │
+│  🔬 derived_1         │                                  │
+│                       │                                  │
+│  [Clear Registry]     │   ┌────────────────────────┐    │
+│  [Load Test Data]     │   │ 📎 file.csv  [×]       │    │
+│                       │   │ [message input........] │    │
+│                       │   │              [Send  →]  │    │
+│                       │   └────────────────────────┘    │
+└───────────────────────┴─────────────────────────────────┘
 ```
 
----
+### 10.4 UI Behaviours
 
-## 15. Open Questions
+**Manifest panel:** Refreshes after every turn. Each artefact row is colour-coded by provenance (engine=blue, user_upload=amber, derived=green). Clicking a row shows the first 5 rows of the data in a tooltip.
 
-| # | Question | Owner |
-|---|----------|-------|
-| OQ1 | Should policies be editable at runtime (via API) or only set at type-creation time? | Engineering |
-| OQ2 | Does the chatbot need user authentication (per-user conversation history)? | Product |
-| OQ3 | Should lineage support arbitrary depth traversal or cap at a configured max depth? | Engineering |
-| OQ4 | What blob stores need to be supported in v1 (S3 only, or GCS + Azure too)? | Platform |
-| OQ5 | Should the frontend's code execution sandbox be opt-in (preview-only by default)? | Security |
+**Intent approval card:** When the LLM proposes to run code, display a card showing the plain-English intent description with [Run] and [Skip] buttons. Code is hidden by default with a [Show code] toggle for technical users.
+
+**Result rendering:** DataFrames render as scrollable tables (max 10 rows shown, "show more" toggle). Series render as a simple two-column table. Scalars render inline in the assistant message. Errors render in a red-bordered block with the error message only (no raw traceback).
+
+**Register derived artefact:** After a successful execution returning a DataFrame or Series, show a small form: name field (pre-filled with LLM suggestion) and description field. [Register] button calls the backend to add to the registry.
+
+**Load Test Data button:** Calls `/api/load-test-data` which registers all synthetic fixtures into the registry and returns the updated manifest. Allows immediate testing without a file upload.
+
+### 10.5 Backend Endpoints
+
+|Method  |Path                   |Description                                                                                                    |
+|--------|-----------------------|---------------------------------------------------------------------------------------------------------------|
+|`POST`  |`/api/chat`            |Main chat turn. Accepts `multipart/form-data`: `message`, optional `file`, `session_id`. Returns streaming SSE.|
+|`GET`   |`/api/manifest`        |Returns current session manifest as plain text.                                                                |
+|`POST`  |`/api/register-derived`|Body: `{name, description, execution_id}`. Registers the output of a prior execution as a derived artefact.    |
+|`POST`  |`/api/load-test-data`  |Registers all synthetic test fixtures. Returns manifest.                                                       |
+|`DELETE`|`/api/registry`        |Clears the session registry.                                                                                   |
+
+-----
+
+## 11. Acceptance Criteria
+
+|#    |Criterion                                                                                                                                                |
+|-----|---------------------------------------------------------------------------------------------------------------------------------------------------------|
+|AC-01|All 10 valid code examples execute successfully and return the expected result type                                                                      |
+|AC-02|All 11 violating code examples are blocked before execution with a clear error message                                                                   |
+|AC-03|Uploading a CSV file in the test chat UI results in a registered artefact visible in the manifest within one turn                                        |
+|AC-04|A chain of three analyses, each consuming the previous output, completes successfully with parent linkage visible in the manifest                        |
+|AC-05|A timed-out analysis (infinite loop) is killed within `timeout + 2` seconds and returns an error without crashing the server                             |
+|AC-06|The registry manifest, when injected into the LLM prompt, enables the LLM to correctly identify joinable artefacts by index without being explicitly told|
+|AC-07|All tests in the test suite pass with `pytest` against a clean environment                                                                               |
+
+-----
+
+## 12. Open Questions
+
+|#    |Question                                                                                                                                         |Owner|
+|-----|-------------------------------------------------------------------------------------------------------------------------------------------------|-----|
+|OQ-01|Should the registry support non-tabular artefacts (dicts, scalars registered explicitly)? Scalars currently fall back to `type.__name__` summary.|—    |
+|OQ-02|For large DataFrames (>10M cells), should `get()` return a lazy proxy rather than the full object to avoid subprocess serialisation overhead?    |—    |
+|OQ-03|Should derived artefacts be immutable once registered, or allow overwrite? Current spec allows overwrite.                                        |—    |
+|OQ-04|Docker-based executor isolation: when is the subprocess approach insufficient and a container boundary required?                                 |—    |
+|OQ-05|Should the manifest include a `sample` (first 2 rows) for each artefact to help the LLM understand data shape without running code?              |—    |
