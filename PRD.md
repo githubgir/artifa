@@ -407,7 +407,19 @@ Single-page React application served from a Python FastAPI backend. No build ste
 
 -----
 
-## 12. Open Questions
+## 12. Architecture Decisions (resolved)
+
+These open questions were resolved before implementation:
+
+|#    |Question                                            |Decision                                                                                              |
+|-----|----------------------------------------------------|------------------------------------------------------------------------------------------------------|
+|AD-01|Session storage backend                             |**Redis** — sessions serialised as JSON (DataFrames as parquet hex), TTL 4 hours.                     |
+|AD-02|LLM interface for code execution                    |**Claude tool use** — `run_analysis` tool with `intent`, `code`, `requested_artefacts` parameters.   |
+|AD-03|Frontend build approach                             |**CDN React** — single `frontend/index.html`, no build step; adequate for PoC/test harness.           |
+|AD-04|Sandbox library scope                               |**Configurable allow-list** via `SANDBOX_ALLOWED_LIBS` env var (default: `pd,np`).                    |
+|AD-05|Manifest data sample (OQ-05)                        |**2 sample rows + schema with dtypes** — categorical columns labelled `(cat)` in schema line.         |
+
+## 13. Open Questions
 
 |#    |Question                                                                                                                                         |Owner|
 |-----|-------------------------------------------------------------------------------------------------------------------------------------------------|-----|
@@ -415,4 +427,3 @@ Single-page React application served from a Python FastAPI backend. No build ste
 |OQ-02|For large DataFrames (>10M cells), should `get()` return a lazy proxy rather than the full object to avoid subprocess serialisation overhead?    |—    |
 |OQ-03|Should derived artefacts be immutable once registered, or allow overwrite? Current spec allows overwrite.                                        |—    |
 |OQ-04|Docker-based executor isolation: when is the subprocess approach insufficient and a container boundary required?                                 |—    |
-|OQ-05|Should the manifest include a `sample` (first 2 rows) for each artefact to help the LLM understand data shape without running code?              |—    |
